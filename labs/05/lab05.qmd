@@ -1,0 +1,527 @@
+---
+title: "Lab 5"
+subtitle: "Big Data Algorithms"
+author: "ivetta volowelsky"
+format: docx 
+#html:
+toc: true
+toc-depth: 2
+    #number-sections: false
+    code-copy: true
+    embed-resources: true
+execute:
+  eval: false
+---
+
+This lab has exercises that reinforce Lecture 5 (`lectures/lec05_basic_sql_continued.qmd`): the new SQL from computed columns to subqueries. There is one short problem for each idea in the lecture, in the same order as the lecture.
+
+::: {.callout-warning}
+## Ground rules
+* Leave the "#TODO text [question text] text" line and start a new line underneath and write your answers on that new line
+* Write each SQL statement underneath its `#TODO` line, and below it paste the answer Postgres gave you (or, if it is long, the first few rows).
+* Use only what we covered in Lectures 4 and 5.
+:::
+
+::: {.callout-note}
+## `awk` is only for reference
+The lecture shows the `awk` version of almost every SQL query. **`awk` is only for reference**: there are no `awk` questions in this lab, and every answer here requires writing SQL (or English).
+:::
+
+# Part 0: Setup
+
+I'm assuming your private github repository for this class is in the following location. If not, please edit the location below:
+
+```bash
+export my_52002_repo="$HOME/workspace/HUJI_52002_Fall_2026"
+```
+
+Create a directory for this assignment, download this file and move it into `$my_52002_repo/labs/05/`. As in the previous labs, commit / push after chunks of work; the timestamp of your final push is your submission date.
+
+As in Lab 4, the SQL is done **on your laptop**, in the `lab04` database that already holds the `covid` table. Start postgres from bash below:
+
+```bash
+psql lab04
+```
+
+```sql
+-- turn on timing so you can see how long queries take
+\timing on
+-- convenience for display so everything goes to console (rather than opening in `less`)
+\pset pager off
+--- let's make sure the data is still there
+SELECT count(*) FROM covid;
+```
+
+If that last line errored or didn't give the correct number of rows 884,737, you'll have to set up the database again (see beginning of lab 4).
+
+# Part 1: `count(*)` vs `count(column)`
+
+```sql
+#TODO [in one query: the number of rows, the number of rows with a recorded deaths value, and the number with a recorded fips <1pts>]
+Time: 29.084 ms
+lab04=# SELECT count(*), count(deaths), count(fips) FROM covid;
+ count  | count  | count  
+--------+--------+--------
+ 884737 | 865976 | 876471
+(1 row)
+
+#TODO [which state(s) have rows with a missing deaths value, and how many such rows each? <1pts>]
+Time: 42.944 ms
+lab04=# SELECT state, count(*) FROM covid WHERE deaths IS NULL GROUP BY state;
+    state    | count 
+-------------+-------
+ Puerto Rico | 18761
+(1 row)
+
+Time: 35.890 ms
+```
+
+# Part 2: Row-level vs aggregate
+
+#TODO [For each of these three queries, say whether it is row-level or aggregate, and how many rows it returns: (a) `SELECT county FROM covid WHERE state = 'Ohio' AND date = '2020-12-31';` (b) `SELECT max(cases) FROM covid WHERE state = 'Ohio';` (c) `SELECT state, max(cases) FROM covid GROUP BY state;` <2pts>]
+(a) Row-level query; returns 88 rows (one row for each county in Ohio on 2020-12-31).
+(b) Aggregate query; returns 1 row (a single summary value giving the maximum cases in Ohio).
+(c) Aggregate query (grouped); returns 55 rows (one row per distinct state/territory in the dataset).
+
+# Part 3: Tuples for `DISTINCT`
+
+```sql
+#TODO [on 2020-06-30: the number of different county names, and the number of different (state, county) pairs, in one query <1pts>]
+SELECT count(DISTINCT county), count(DISTINCT (state, county)) FROM covid WHERE date = '2020-06-30';
+
+ count | count 
+-------+-------
+  1880 |  3150
+(1 row)
+
+Time: 59.590 ms
+```
+
+#TODO [Why is the second number bigger? <1pts>]
+Because many different states share the same county names (for example, Washington County or Jefferson County appear in multiple states). count(DISTINCT county) counts each county name only once nationwide, whereas count(DISTINCT (state, county)) counts each state-county pair separately.
+
+```sql
+#TODO [the cases and deaths of Miami-Dade, Florida on 2020-12-31, using a tuple comparison (state, county) = (...) instead of two separate conditions <1pts>]
+SELECT cases, deaths FROM covid WHERE date = '2020-12-31' AND (state, county) = ('Florida', 'Miami-Dade');
+
+ cases  | deaths 
+--------+--------
+ 298872 |   4188
+(1 row)
+```
+
+# Part 4: Computed columns
+
+```sql
+#TODO [deaths divided by cases for Cook County, Illinois on 2020-12-31 (with nothing else changed) <1pts>]
+ ?column? 
+----------
+        0
+```
+
+#TODO [Why did you get 0? <1pts>]
+Because both deaths and cases are integer columns, so Postgres performs integer division and drops the decimal part. Since deaths is smaller than cases, the true ratio is less than 1 and gets truncated to 0.
+
+```sql
+#TODO [fix the previous query get the actual rate and name the column death_rate <1pts>]
+SELECT 1.0 * deaths / cases AS death_rate FROM covid WHERE date = '2020-12-31' AND (state, county) = ('Illinois', 'Cook')
+#TODO [the same as a percentage rounded to 2 decimals, named death_rate_pct (you should get 2.10) <1pts>]
+SELECT round(100.0 * deaths / cases, 2) AS death_rate_pct FROM covid WHERE date = '2020-12-31' AND (state, county) = ('Illinois', 'Cook');
+#TODO [on 2020-12-31: the county, state and death_rate_pct of the 5 counties with at least 10000 cases that have the highest death rate (leave out the missing deaths) <2pts>]
+SELECT county, state, round(100.0 * deaths / cases, 2) AS death_rate_pct FROM covid WHERE date = '2020-12-31' AND cases >= 10000 AND deaths IS NOT NULL ORDER BY death_rate_pct DESC LIMIT 5;
+```
+
+# Part 5: `CASE`
+
+```sql
+#TODO [on 2020-12-31: label each county 'high' if it has at least 1000 deaths, 'medium' if at least 100 and 'low' otherwise, name the label size, and count the counties in each label <2pts>]
+lab04=# SELECT CASE WHEN deaths >= 1000 THEN 'high' WHEN deaths >= 100 THEN 'medium' ELSE 'low' END AS size, count(*) FROM covid WHERE date = '2020-12-31' GROUP BY size;
+  size  | count 
+--------+-------
+ high   |    61
+ low    |  2697
+ medium |   487
+(3 rows)
+
+Time: 101.188 ms
+```
+
+#TODO [78 counties have a missing deaths value on 2020-12-31. Which label did they get, and why? Is that label correct? <1pts>]
+They got the label 'low'. In SQL, comparing a NULL value with >= 1000 or >= 100 does not evaluate to true, so all 78 rows with missing deaths fell into the catch-all ELSE 'low' branch. This label is not correct because their death counts are unknown/missing rather than actually low.
+
+# Part 6: String functions
+
+```sql
+#TODO [on 2020-12-31: the 3 counties with the most deaths, shown as one column place like "Cook, Illinois" next to the deaths (leave out the missing deaths) <1pts>]
+          place          | deaths 
+-------------------------+--------
+ New York City, New York |  25144
+ Los Angeles, California |  10345
+ Cook, Illinois          |   8285
+(3 rows)
+#TODO [the state of Harris County, Texas on 2020-12-31 in capital letters <1pts>]
+ upper 
+-------
+ TEXAS
+(1 row)
+
+Time: 35.331 ms
+#TODO [on 2020-12-31: the 5 shortest county names (with their state and their length), shortest first, then in alphabetical order <1pts>]
+ county |    state     | length 
+--------+--------------+--------
+ Ada    | Idaho        |      3
+ Bay    | Florida      |      3
+ Bay    | Michigan     |      3
+ Bee    | Texas        |      3
+ Day    | South Dakota |      3
+(5 rows)
+
+Time: 30.476 ms
+#TODO [on 2020-12-31: the first two characters of the fips code of every Ohio county, and how many counties have each (there should be one row) <1pts>]
+ fips_prefix | count 
+-------------+-------
+ 39          |    88
+(1 row)
+
+Time: 29.853 ms
+#TODO [how many rows have a state name with extra spaces at either end? <1pts>]
+ count 
+-------
+     0
+(1 row)
+
+Time: 72.331 ms
+```
+
+# Part 7: Missing data helpers: `coalesce` and `NULLIF`
+
+```sql
+#TODO [on 2020-12-31, in one query: the number of rows, the number with a recorded deaths value, the mean deaths rounded to 2 decimals, and the mean deaths with the missing values counted as 0, rounded to 2 decimals <2pts>]
+ count | count | mean_deaths | mean_deaths_zero 
+-------+-------+-------------+------------------
+  3245 |  3167 |      109.27 |           106.64
+(1 row)
+
+Time: 34.926 ms
+```
+
+#TODO [Which of the two means is the right "average deaths per county", and why? <1pts>]
+The first mean avg(deaths), which ignores missing values is the right one. The 78 counties with NULL deaths do not actually have 0 deaths—their death counts are simply missing/unreported. Counting unknown values as 0 artificially pulls the average down, whereas ignoring `NULL`s gives the true average among counties that reported data.
+
+```sql
+#TODO [on 2020-12-31: the county, state, cases, deaths and death rate (in percent) of every county with 0 cases, without a division-by-zero error <1pts>]
+ county  |  state   | cases | deaths | death_rate_pct 
+---------+----------+-------+--------+----------------
+ Unknown | Kansas   |     0 |    408 |               
+ Unknown | Maryland |     0 |     57 |               
+(2 rows)
+
+Time: 36.051 ms
+```
+
+# Part 8: Set operations
+
+In this part, "the top 5" of a day means the 5 counties with the most cases on that day, as (state, county) pairs.
+
+```sql
+#TODO [the counties in the top 5 of 2020-06-30 or the top 5 of 2020-12-31, sorted by state and county (you should get 6) <1pts>]
+   state    |    county     
+------------+---------------
+ Arizona    | Maricopa
+ California | Los Angeles
+ Florida    | Miami-Dade
+ Illinois   | Cook
+ New York   | Nassau
+ New York   | New York City
+(6 rows)
+
+Time: 51.644 ms
+#TODO [the counties in both top 5s <1pts>]
+   state    |    county     
+------------+---------------
+ Arizona    | Maricopa
+ California | Los Angeles
+ Illinois   | Cook
+ New York   | New York City
+(4 rows)
+
+Time: 53.640 ms
+#TODO [the counties in the top 5 of 2020-06-30 but not the top 5 of 2020-12-31 <1pts>]
+  state   | county 
+----------+--------
+ New York | Nassau
+(1 row)
+
+Time: 52.680 ms
+```
+
+#TODO [Why do the `SELECT ... LIMIT 5` parts need parentheses around them? <1pts>]
+Without parentheses, SQL applies ORDER BY and LIMIT to the entire combined result of the UNION/INTERSECT/EXCEPT rather than to each individual SELECT query. The parentheses force Postgres to first find the top 5 counties for each date separately, and only then perform the set operation on those two sets.
+
+```sql
+#TODO [a report of the 3 states with the most deaths on 2020-12-31, with one extra row at the bottom 'all states' and the total deaths of the whole country <2pts>]
+   state    | total_deaths 
+------------+--------------
+ New York   |        37557
+ Texas      |        28155
+ California |        25965
+ all states |       346050
+(4 rows)
+
+Time: 59.408 ms
+```
+
+#TODO [Why `UNION ALL` and not `UNION` for the report above? <1pts>]
+UNION checks for and removes duplicate rows, which requires sorting/hashing and can scramble the row order so all states is no longer guaranteed to stay at the bottom. UNION ALL simply appends the all states row directly to the bottom without unnecessary deduplication, making it faster and preserving the exact report order.
+
+# Part 9: Grouped queries and `HAVING`
+
+```sql
+#TODO [the 3 counties with the largest max(deaths) over the whole year, grouped by state and county, with the column named max_deaths (put the missing values last with NULLS LAST) <1pts>]
+   state    |    county     | max_deaths 
+------------+---------------+------------
+ New York   | New York City |      25144
+ California | Los Angeles   |      10345
+ Illinois   | Cook          |       8285
+(3 rows)
+
+Time: 111.919 ms
+```
+
+Run this query:
+
+```sql
+SELECT state, county, count(*)
+  FROM covid
+  WHERE date = '2020-12-31'
+  GROUP BY state;
+```
+
+#TODO [Why does it fail? Write a fixed version that counts the counties of each state <2pts>]
+It fails because `county` is in the `SELECT` list without being in `GROUP BY` or inside an aggregate function—Postgres does not know which single county name to show when collapsing all rows of a state into one group.
+
+SELECT state, count(*) FROM covid WHERE date = '2020-12-31' GROUP BY state
+          state           | count 
+--------------------------+-------
+ Alabama                  |    67
+ Alaska                   |    28
+ Arizona                  |    15
+ Arkansas                 |    76
+ California               |    58
+ Colorado                 |    64
+ Connecticut              |     9
+ Delaware                 |     4
+ District of Columbia     |     1
+ Florida                  |    68
+
+```sql
+#TODO [on 2020-12-31: the states with more than 150 counties, and how many each (you should get 2) <1pts>]
+  state  | count 
+---------+-------
+ Georgia |   160
+ Texas   |   254
+(2 rows)
+
+Time: 31.905 ms
+```
+
+# Part 10: Dates
+
+```sql
+#TODO [the number of rows of Rhode Island in each month, using extract, oldest month first <1pts>]
+ month | count
+-------+-------
+     3 |    66
+     4 |   180
+     5 |   186
+     6 |   180
+     7 |   186
+     8 |   186
+     9 |   180
+    10 |   186
+    11 |   180
+    12 |   186
+(10 rows)
+
+Time: 45.782 ms
+#TODO [the cases of Cook County, Illinois 30 days before 2020-12-31, using date arithmetic and not by typing the date <1pts>]
+ cases  
+--------
+ 310722
+(1 row)
+
+Time: 42.109 ms
+#TODO [the number of days between the first and the last date of the whole table (you should get 345) <1pts>]
+ days 
+------
+  345
+(1 row)
+
+Time: 32.484 ms
+#TODO [the cases of Cook County, Illinois at the end of each month (cases is a running total, so use max), named month and cases_by_month_end, newest month first; show 3 <2pts>]
+ month | cases_by_month_end 
+-------+--------------------
+    12 |             393652
+    11 |             306369
+    10 |             186405
+(3 rows)
+
+Time: 36.515 ms
+#TODO [the number of rows for each day of the week, with the day's number (0 = Sunday) and its name, Sunday first <1pts>]
+ dow | day_name  | count  
+-----+-----------+--------
+   0 | Sunday    | 125919
+   1 | Monday    | 126279
+   2 | Tuesday   | 126792
+   3 | Wednesday | 127307
+   4 | Thursday  | 127802
+   5 | Friday    | 125087
+   6 | Saturday  | 125551
+(7 rows)
+
+Time: 194.803 ms
+```
+
+#TODO [Why would grouping by `extract(month FROM date)` be wrong if the table had data from both 2020 and 2021, and what does `date_trunc` do differently? <1pts>]
+extract(month FROM date) extracts only the month number (1–12) and discards the year, so January 2020 and January 2021 would both become 1 and get merged into the same group. In contrast, date_trunc('month', date) keeps the year and turns down the date to the first day of that specific month, keeping months from different years in separate groups.
+
+# Part 11: Indexes
+
+First check that your `lab04` database has no index yet (you made one only in the lecture's `lec04` database):
+
+```sql
+\di
+```
+If you already have an index on `covid`, delete it with `DROP INDEX` and the name that `\di` shows, e.g. for the lecture's index:
+
+```sql
+DROP INDEX covid_state_county_idx;
+\di
+```
+
+Now do these exercises:
+
+```sql
+#TODO [run EXPLAIN ANALYZE on the query "the largest cases of Miami-Dade, Florida over the whole year". Write the plan's scan type and the execution time <1pts>]
+                                                           QUERY PLAN                                                            
+---------------------------------------------------------------------------------------------------------------------------------
+ Finalize Aggregate  (cost=13833.83..13833.84 rows=1 width=4) (actual time=141.452..143.419 rows=1 loops=1)
+   ->  Gather  (cost=13833.61..13833.82 rows=2 width=4) (actual time=141.363..143.414 rows=3 loops=1)
+         Workers Planned: 2
+         Workers Launched: 2
+         ->  Partial Aggregate  (cost=12833.61..12833.62 rows=1 width=4) (actual time=134.508..134.509 rows=1 loops=3)
+               ->  Parallel Seq Scan on covid  (cost=0.00..12833.61 rows=3 width=4) (actual time=1.185..134.464 rows=99 loops=3)
+                     Filter: ((state = 'Florida'::text) AND (county = 'Miami-Dade'::text))
+                     Rows Removed by Filter: 294814
+ Planning Time: 2.179 ms
+ Execution Time: 144.651 ms
+(10 rows)
+
+Time: 152.838 ms
+#TODO [create an index on (state, county) <1pts>]
+CREATE INDEX
+Time: 982.660 ms
+#TODO [then run the same EXPLAIN ANALYZE again. <1pts>]
+                                                              QUERY PLAN                                                               
+---------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate  (cost=31.97..31.98 rows=1 width=4) (actual time=2.356..2.356 rows=1 loops=1)
+   ->  Bitmap Heap Scan on covid  (cost=4.50..31.95 rows=7 width=4) (actual time=0.098..2.315 rows=296 loops=1)
+         Recheck Cond: ((state = 'Florida'::text) AND (county = 'Miami-Dade'::text))
+         Heap Blocks: exact=296
+         ->  Bitmap Index Scan on covid_state_county_idx  (cost=0.00..4.50 rows=7 width=0) (actual time=0.058..0.058 rows=296 loops=1)
+               Index Cond: ((state = 'Florida'::text) AND (county = 'Miami-Dade'::text))
+ Planning Time: 3.791 ms
+ Execution Time: 2.382 ms
+(8 rows)
+#TODO [Use a query to determine the size of the table alone, of its indexes alone and of both together <1pts>]
+ table_size | indexes_size | total_size 
+------------+--------------+------------
+ 57 MB      | 6344 kB      | 63 MB
+(1 row)
+
+Time: 9.207 ms
+```
+#TODO [After the index was created, what is the new scan type and the execution time? <1pts>]
+The new scan type is Bitmap Heap Scan / Bitmap Index Scan, and the execution time dropped to 2.382 ms (down from 144.651 ms).
+
+#TODO [Miami-Dade has 296 rows out of 884,737. In big-O, how much work is the sequential scan and how much is the index lookup? <1pts>]
+A sequential scan checks every row in the table, taking O(n) work (where n = 884,737). An index lookup navigates the B-tree in O(log n) steps and reads the k matching rows (k = 296), taking O(log n + k) work.
+#TODO [What is the downside of having an index? <1pts>]
+Indexes take up extra disk space and memory, and they slow down write operations because Postgres has to update the index every time data in the table changes.
+
+```sql
+\di
+#TODO [delete the index <1pts>]
+                        List of relations
+ Schema |          Name          | Type  |     Owner     | Table 
+--------+------------------------+-------+---------------+-------
+ public | covid_state_county_idx | index | elivolowelsky | covid
+(1 row)
+
+lab04=# DROP INDEX covid_state_county_idx;
+DROP INDEX
+
+```
+
+# Part 12: B-trees
+
+**This entire part is optional for undergraduates but required for MASTERS students.** No SQL is needed: answer from the "B-trees" section of the lecture. Show your arithmetic.
+
+#TODO [MASTERS ONLY: Our B-tree has 3 levels. How many pages does Postgres read to find the first "Texas, Harris" row? A binary search over the same 884,737 sorted keys would need about how many steps, and why does it matter that each step is a different disk page? <2pts>]
+#TODO [MASTERS ONLY: A signpost page holds about 157 entries, but a leaf page only about 13. Why are leaf entries so much bigger? <1pts>]
+#TODO [MASTERS ONLY: Our root page has only 5 pointers, although it has room for about 225. Why? At what number of leaf pages would the tree need a 4th level? <2pts>]
+#TODO [MASTERS ONLY: Using the lecture's table (about 150 pointers per page and about 1,100 rows per leaf page), how many levels would a table of 10 billion rows need? <1pts>]
+#TODO [MASTERS ONLY: The index on (state, county) takes about 6 MB, but one on (state, county, date) takes about 35 MB, for the same 884,737 rows. Why is the second so much bigger? <1pts>]
+#TODO [MASTERS ONLY: The index is sorted by state first, then county. Can it help the query `WHERE county = 'Harris'` (no state)? What about `WHERE state = 'Texas'` (no county)? Explain using how the leaf pages are ordered <2pts>]
+
+# Part 13: Subqueries
+
+```sql
+#TODO [the date, county, state and deaths of the row(s) with the most deaths in the whole table, using a scalar subquery <1pts>]
+    date    |    county     |  state   | deaths 
+------------+---------------+----------+--------
+ 2020-12-31 | New York City | New York |  25144
+(1 row)
+
+Time: 73.702 ms
+#TODO [the date, county and cases of the row(s) with the most cases in Florida <1pts>]
+    date    |   county   | cases  
+------------+------------+--------
+ 2020-12-31 | Miami-Dade | 298872
+(1 row)
+
+Time: 68.881 ms
+#TODO [on 2020-12-31: how many Texas counties had more cases than the average Texas county on that day? (you should get 35 of the 254) <2pts>]
+ count 
+-------
+    35
+(1 row)
+
+Time: 73.059 ms
+#TODO [the date, county, state and cases of the row(s) on the first date in the table, using a scalar subquery with min(date) (you should get one row) <1pts>]
+    date    |  county   |   state    | cases 
+------------+-----------+------------+-------
+ 2020-01-21 | Snohomish | Washington |     1
+(1 row)
+
+Time: 58.035 ms
+#TODO [on 2020-12-31: the county, state and deaths of the counties with more deaths than Cook County, Illinois on that day, where the subquery finds Cook's deaths (you should get 2) <1pts>]
+    county     |   state    | deaths
+---------------+------------+--------
+ New York City | New York   |  25144
+ Los Angeles   | California |  10345
+(2 rows)
+
+Time: 62.416 ms
+
+\q
+```
+
+# Final checklist
+
+Before you push, check that:
+
+* every `#TODO` has a line afterwards that is filled in with your SQL, the real output, or a written English answer to the question in your own words;
+* there are no `awk` commands in your answers (`awk` is only for reference);
+* the index from Part 11 is deleted (`\di` in `psql lab04` lists no `covid` index);
+* the file renders: `quarto render lab05.qmd` produces an HTML page with no errors (nothing in this lab is executed during rendering).
