@@ -790,7 +790,22 @@ florida_old shows 137611 - the old value , before the update.
 
 ```sql
 #TODO [clean up: drop the view and florida_old, and check with \dt that only covid is left <1pts>]
+lab04=# SELECT count(*) FROM covid;
+ count  
+--------
+ 884737
+(1 row)
 
+Time: 73.756 ms
+lab04=# \dt
+           List of relations
+ Schema | Name  | Type  |     Owner     
+--------+-------+-------+---------------
+ public | covid | table | elivolowelsky
+(1 row)
+
+lab04=# \dv
+Did not find any relations.
 ```
 
 # Part 11: Storage
