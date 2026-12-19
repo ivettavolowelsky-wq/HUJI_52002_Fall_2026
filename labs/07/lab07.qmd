@@ -1,0 +1,273 @@
+---
+title: "Lab 7"
+subtitle: "Big Data Algorithms"
+author: "YOUR NAME HERE"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    number-sections: false
+    code-copy: true
+    embed-resources: true
+execute:
+  eval: false
+---
+
+::: {.callout-warning}
+## Ground rules
+* Leave the "#TODO text [question text] text" line and start a new line underneath and write your answers on that new line
+* Write each SQL statement underneath its `#TODO` line, and below it paste the answer Postgres gave you (or, if it is long, the first few rows).
+* Use only what we covered in Lectures 4, 5, 6 and 7. (Two small things not in the lectures are given to you where you need them)
+:::
+
+This lab has exercises that reinforce Lecture 7 (`lectures/lec07_cleaning_multiple_tables_joins.qmd`): data hygiene (duplicates and missing data in a pipeline of views), relational databases with multiple tables (keys and normalization) and the relationships between tables. Joins are the subject of Lab 8, which continues from where this lab ends. 
+
+This time the data is not `covid.csv`; it is the real transaction log of an online shop, one flat file that you first clean and then split into a normalized set of tables that you design yourself. In the real world, when starting from scratch, you design the database tables already in normalized form, then insert the raw data into them, and only afterwards do the cleaning. Although that is how we taught how the pipeline should operate in class (clean the normalized tables with views, then put them back together with joins in views which Lab 8 will practice), this lab goes in a different order, because we are starting from a raw dataset that is not in normalized form. Its keys are not even spelled consistently and it has duplicate rows, so it cannot be split into tables with primary and foreign keys until it has been cleaned: here we clean first and normalize second. This is real data, so there may be some problems along the way!
+
+
+# Part 0: Setup
+
+I'm assuming your private github repository for this class is in the following location. If not, please edit the location below:
+
+```bash
+export my_52002_repo="$HOME/workspace/HUJI_52002_Fall_2026"
+```
+
+Create a directory for this assignment and change into it, 
+
+```bash
+mkdir $my_52002_repo/labs/07 && cd $my_52002_repo/labs/07
+```
+
+Download the **Online Retail** data set of the UCI Machine Learning Repository: every transaction between 2010-12-01 and 2011-12-09 of a UK-based online shop that sells gifts, mostly to wholesalers (Chen, D. (2015), doi:10.24432/C5BW33, license CC BY 4.0):
+
+```bash
+curl -L -o retail.csv https://archive.ics.uci.edu/static/public/352/data.csv
+```
+
+`retail.csv` is 45 MB of data, and data does not belong in git. It stays here in `labs/07`, so make git ignore it (see "What git should not hold: `.gitignore`" in Lecture 3):
+
+```bash
+#TODO [append the line to your repository's .gitignore that makes git ignore labs/07/retail.csv, then run git status and check that retail.csv is not listed <1pts>]
+```
+
+Now look at the file so we get an idea of the column types which will be necessary for later:
+
+```bash
+head retail.csv -n 5 | column -s, -t
+```
+
+The type of each column is fixed when the table is created, so decide it *now*, from the raw data while in linux, before anything goes into the database. The tricky one is `UnitPrice`: money needs an exact `numeric(precision, scale)` type in postgres, where *scale* is the number of digits after the decimal point and *precision* the total number of digits. A scale that is too small does not give an error: Postgres silently rounds. So find out how many digits the prices really have.
+
+You cannot simply `cut -d, -f6`: some descriptions contain a comma inside quotes (e.g. `"SET 3 RETROSPOT TEA,COFFEE,SUGAR"`), which shifts the columns of those rows. But the price is always the *third field from the end* (`UnitPrice,CustomerID,Country`), and `rev` reverses every line, so:
+
+```bash
+rev retail.csv | cut -d, -f3 | rev | tail -n +2 > scratch_prices.txt   # every UnitPrice, without the header
+sort -n scratch_prices.txt | head -n 1                 # -11062.06: the smallest price
+sort -n scratch_prices.txt | tail -n 1                 # 38970: the largest price
+grep -cE '\.[0-9]{2,}' scratch_prices.txt            # 510636: most of the 541909 prices have two decimals
+grep -cE '\.[0-9]{3,}' scratch_prices.txt            # 4: four rows have three decimals
+grep -cE '\.[0-9]{4,}' scratch_prices.txt            # 0: no rows have four decimals
+rm scratch_prices.txt #cleanup
+```
+
+From the output above, we should probably keep the third decimal so we'll use numeric(10,3) for that column when creating the database.
+
+#TODO [If you employ numeric(10,2), what would silently happen when importing to postgres? <1pt>]
+
+This lab gets its own database, so nothing in it can disturb the `covid` table of the previous labs.
+
+```bash
+#TODO [the command that creates a new, empty postgres database called "retail" <2pts>]
+```
+
+Now start postgres from this folder (so that `\copy` finds the file) in the new database:
+
+```bash
+psql retail
+```
+
+```sql
+-- turn on timing so you can see how long queries take
+\timing on
+-- convenience for display so everything goes to console (rather than opening in `less`)
+\pset pager off
+```
+
+```sql
+#TODO [create the table retail_raw with a correctly-typed column for each of the 8 columns of retail.csv, with the numeric type you chose in Part 0 for unit_price (the expected numbers in this lab are for numeric(10,3)) <2pts>]
+#TODO [load retail.csv into it with \copy ... CSV HEADER. You should get COPY 541909 <1pts>]
+```
+
+# Part 1: Is it clean?
+
+Let the unit of this dataset be `invoice_no:stock_code`.
+
+```sql
+#TODO [in one query: the number of rows of retail_raw, the number of distinct rows, and the number of distinct units (you should get 541909, 536641 and 531225) <2pts>]
+```
+
+Duplicates are not the only thing to check. Each key must also be spelled one way. Two rows can only be recognized as duplicates if their keys are written identically, and this file has a problem:
+
+```sql
+SELECT stock_code, count(*)
+  FROM retail_raw
+  WHERE upper(stock_code) = '85123A'            -- using upper ignores case (which is the problem)
+  GROUP BY stock_code;                          -- 85123A 2313, 85123a 67: one product, two spellings
+SELECT count(DISTINCT stock_code)               AS n_spellings,
+       count(DISTINCT upper(trim(stock_code)))  AS n_codes
+  FROM retail_raw;                              -- 4070 and 3958: 112 codes appear in more than one spelling
+```
+
+# Part 2: De-duplication
+
+You saw in Part 1 that some keys have two spellings. So the first layer of the pipeline must fix the spelling of the key columns (`invoice_no`, `stock_code`, and `country`, which the `invoices` table will need) *before* it removes the exact duplicates. This is not cleaning the raw table: `retail_raw` stays exactly as the source sent it, and the fix lives in the view.
+
+```sql
+#TODO [create the view retail_uniq on top of retail_raw that selects trim(invoice_no) AS invoice_no, upper(trim(stock_code)) AS stock_code, description, quantity, invoice_date, unit_price, customer_id and trim(country) AS country, and removes the exact duplicates with SELECT DISTINCT. Count its rows (you should get 536641) and the number of distinct stock codes in it (you should get 3958) <3pts>]
+```
+
+Unlike the lecture's feed, this file has no `loaded_at` column that says which row is newer. Let's see what the key duplicates look like:
+
+```sql
+#TODO [the number of (invoice_no, stock_code) pairs that still have more than one row in retail_uniq (you should get 5201) <2pts>]
+#TODO [show every row of invoice 536381 and stock_code '71270', and every row of invoice 536544 and stock_code '21218'. What differs between the rows of a pair? <2pts>]
+```
+
+#TODO [In the lecture a key duplicate was a *correction* and you kept the newest. Is that the right rule here? You must now make a decision about what ONE row of the cleaned data is. Consider three options: 
+
+(a) one row per (invoice_no, stock_code), keeping the row with the largest quantity; 
+(b) one row per (invoice_no, stock_code) with the quantities added (and, say, the smallest price); 
+(c) one row per (invoice_no, stock_code, unit_price) with the quantities added, so that lines with different prices stay apart. 
+
+For invoice 536544 and stock_code '21218' (the lines you showed above), compute the revenue quantity * unit_price that each option gives and compare it with the revenue of the two original rows. Which option loses no revenue? Choose one option and defend your choice in two or three sentences. <4pts>]
+
+Now implement your decision as the next layer of the pipeline. (The expected numbers in the rest of this lab are for option (c). If you chose another option, your numbers will differ: say so, and say how much revenue your option loses.)
+
+```sql
+#TODO [create the view retail_uniq_key on top of retail_uniq with ONE row per (invoice_no, stock_code, unit_price, customer_id, country) (retail_uniq already fixed their spelling), whose quantity is the sum of the quantities, invoice_date is the smallest invoice_date and description is the smallest description (customer_id and country never differ within an (invoice_no, stock_code) pair in this data, so grouping by them does not split anything). Output the columns invoice_no, stock_code, description, quantity, invoice_date, unit_price, customer_id and country <4pts>]
+#TODO [count the rows of retail_uniq_key (you should get 531801), and show the rows of invoice 536381 / stock_code 71270 and of invoice 536544 / stock_code 21218 again (you should get one row with quantity 4 at 1.25, and two rows, 2 at 3.75 and 1 at 8.47) <2pts>]
+#TODO [check your view in two ways: the number of (invoice_no, stock_code, unit_price) groups with more than one row in retail_uniq_key (you should get 0), and sum(quantity * unit_price) of retail_uniq and of retail_uniq_key (you should get 9726006.954 twice: no revenue was lost) <3pts>]
+```
+
+#TODO [What could the primary key be for a table that holds the lines of an invoice? Give two answers: (1) a natural key made of some of the columns of retail_uniq_key, and (2) an invented id (see "A postgres hard-coded invented id" in the lecture). Which one is only possible *because* of the view you just made? Say which one the rest of this lab uses. <3pts>]
+
+# Part 3: Cleaning rules in a view
+
+```sql
+#TODO [create the view retail_uniq_key_clean on top of retail_uniq_key with: invoice_no, stock_code, invoice_date, unit_price, customer_id and country unchanged (the key view already cleaned them); description through NULLIF(trim(description), ''); quantity cast to integer (sum() gave bigint); and five flags: is_cancellation (invoice_no starts with 'C'), quantity_not_positive, price_not_positive, not_a_product (the stock_code is NOT 5 digits and up to 2 uppercase letters: stock_code !~ '^[0-9]{5}[A-Z]{0,2}$', where !~ means "does not match this pattern"; these are rows such as POST, DOT and M) and customer_missing <4pts>]
+#TODO [count the rows of each flag, in ONE query (you should get 9218, 10554, 2508, 2986 and 134986). Hint: count(*) FILTER (WHERE ...) <2pts>]
+#TODO [Show the rows of retail_uniq_key_clean with a negative unit_price, with all their flags (you should get 2 rows). Are they errors? What are they, and which of your flags catch them? <2pts>]
+```
+
+#TODO [The view *flags* the odd rows and does not delete them. Why is that a better design than a view that drops all cancellations and non-product rows? Name one question for which you would *keep* the cancellations and one for which you would drop them. <2pts>]
+
+# Part 4: Missing data
+
+```sql
+#TODO [in ONE query on retail_uniq_key_clean: the number of rows with a missing description, customer_id, quantity, unit_price and country, using count(*) - count(column) (you should get 1454, 134986, 0, 0 and 0) <2pts>]
+```
+
+#TODO [Why are the descriptions missing? What kind of "transaction" has no customer, no price and no description (compare with the 2508 rows of price_not_positive: how many of those do have a description (you should get 1054), and what are they)? Are they missing at random? <3pts>]
+
+#TODO [Why can the missing customer_id (25 % of all rows!) *not* be fixed by looking at the other rows? Which of the lecture's four options (drop, fill in 0, mean imputation, advanced imputation) is sensible here, and what should the design of the `invoices` table in Part 5 do about it? <3pts>]
+
+Descriptions repeat for every product, so the `products` table of Part 5 needs ONE description per stock code. Use the **most frequent** description of each stock code. This is a "keep the first row of each group" job, like the lecture's de-duplication:
+
+```sql
+#TODO [create the view product_description with ONE row for each stock code that has at least one description: the stock_code and its most frequent description, ties broken by the description itself. Use row_number() OVER (PARTITION BY stock_code ORDER BY count(*) DESC, description) on a GROUP BY stock_code, description query in a derived table, and keep rn = 1. Count its rows (you should get 3848) and show it for stock_codes '85123A', '20713' and '22139' (you should get WHITE HANGING HEART T-LIGHT HOLDER, JUMBO BAG OWLS and RETROSPOT TEA SET CERAMIC 11 PC) <4pts>]
+```
+
+We will hopefully revisit this later with more advanced imputation techniques using predictive modeling in R/Python.
+
+# Part 5: Designing the tables (normalization)
+
+The cleaned view repeats a lot: the description of a product is stored on every one of its lines, and the country and the customer on every line of an invoice. In this part **you** design the tables, then build and populate them. Think first. The next questions are about the facts in the data, not about SQL syntax, so most of them need one small query.
+
+```sql
+#TODO [on retail_uniq_key_clean: the number of distinct invoice_no, of distinct customer_id and of distinct country (you should get 25900, 4372 and 38) <1pts>]
+#TODO [the number of invoices that have more than one distinct customer_id, more than one distinct country, and more than one distinct invoice_date (you should get 0, 0 and 43; three queries or one query with three subqueries) <3pts>]
+#TODO [the number of customers (customer_id IS NOT NULL) that have more than one distinct country (you should get 8) <2pts>]
+#TODO [the number of stock codes that have more than one distinct unit_price (you should get 3554) <1pts>]
+```
+
+#TODO [From these numbers, answer: (1) Does the country belong to the customer or to the invoice? (2) Does the invoice date belong to the invoice? What are the 43 invoices where it is not one value (show 2 of them), and how would you make it one value? (3) Does the unit price belong to the product, or to the line? Why? <5pts>]
+
+#TODO [Write down your design in words: each table, its columns, its primary key and its foreign keys. The tables must be: customers, products, invoices and invoice_lines. For each primary key say if it is *natural* (from the data) or *invented* (made by Postgres), and why. Say which foreign keys may be NULL, and why. <6pts>]
+
+#TODO [The `customers` table of your design has no column besides the id. Is a one-column table silly? What does it give you that a plain integer `customer_id` column in `invoices` would not? <2pts>]
+
+#TODO [`country` has just 38 different values but is repeated on 25,900 invoices. Would you make a `countries` table? Give one argument for and one against. (There is no wrong answer: the lab uses a text column.) <2pts>]
+
+Now build it. Everything is in ONE transaction, so a failure leaves no half-built tables behind. The design below is a *suggestion*: if you chose differently above, justify it in the answer to the last question of this part and keep your own table and column names for the rest of the lab (the numbers you should get stay the same).
+
+The second insert into `products` needs `NOT IN`, the opposite of `IN`: `x IN (SELECT ...)` (Lecture 6) is true when `x` is one of the values the subquery returns, and `x NOT IN (SELECT ...)` is true when it is none of them. (One caution: if the subquery returns a `NULL`, `NOT IN` is never true, so make sure the subquery's column has no `NULL`s.)
+
+```sql
+#TODO [create the four tables in ONE transaction: customers (id integer PRIMARY KEY); products (an id that Postgres hands out as primary key, a stock_code that is NOT NULL and UNIQUE, and a description that may be NULL); invoices (invoice_no text PRIMARY KEY, invoice_date timestamp NOT NULL, a customer_id that may be NULL but if present must exist in customers, and country text NOT NULL); invoice_lines (an invoice_no foreign key into invoices, a product_id foreign key into products, a unit_price numeric(10,3) and a quantity integer NOT NULL, with the primary key (invoice_no, product_id, unit_price) and no id of its own) <4pts>]
+#TODO [populate customers with the distinct customer_ids of retail_uniq_key_clean that are not NULL (you should get INSERT 0 4372) <2pts>]
+#TODO [populate products in TWO inserts: first from product_description (INSERT 0 3848), then the stock codes that are NOT IN product_description with a NULL description (INSERT 0 110) <3pts>]
+#TODO [populate invoices with one row per invoice: GROUP BY invoice_no, customer_id, country and take min(invoice_date) as its date (you should get INSERT 0 25900) <3pts>]
+#TODO [populate invoice_lines from retail_uniq_key_clean. Its product_id comes from a scalar subquery that looks up the product's id by its stock_code, the way the lecture filled in county_id for daily_counts: (SELECT p.id FROM products AS p WHERE p.stock_code = r.stock_code) (you should get INSERT 0 531801; about 10 seconds). Then run ANALYZE on the four tables <3pts>]
+```
+
+#TODO [Why did we insert the tables in this order (customers and products, then invoices, then invoice_lines)? What would Postgres have said if you had started with invoice_lines? <2pts>]
+
+#TODO [Why did you take `min(invoice_date)` for the invoice? What information did you throw away for the 43 invoices, and is that a problem for this data? <2pts>]
+
+```sql
+#TODO [show the first 3 rows of each of the four tables <2pts>]
+#TODO [run \di. List the indexes that were built and which rule built each one. <2pts>]
+```
+
+Did splitting the table save space? Compare, as in the lecture:
+
+```sql
+#TODO [compare the sizes: pg_total_relation_size of retail_raw, and of the four new tables added up (you should get about 60 MB and about 56 MB) <2pts>]
+```
+
+#TODO [Normalization saved only a little space here. Where does the saved space come from, and what costs most of it again? (Hint: \di+ and the size of invoice_lines_pkey, about 26 MB.) Is saving space the main reason to normalize? <2pts>]
+
+# Part 6: Do the rules work?
+
+Each of these must fail, and each one is inside a transaction that you roll back (`BEGIN; ...; ROLLBACK;`), so that nothing changes even if one of them goes through by mistake:
+
+```sql
+#TODO [insert a second product with stock_code '85123A'. Paste the error <1pts>]
+#TODO [insert a line for the invoice_no '999999' (which does not exist) with product_id 1, quantity 1 and price 1.00. Paste the error <1pts>]
+#TODO [delete customer 17850 from customers. Paste the error <1pts>]
+#TODO [insert an invoice '999999' with no date. Paste the error <1pts>]
+```
+
+#TODO [Which rule stopped each of the four? Write down the rule name Postgres printed (e.g. `products_stock_code_key`); for a NOT NULL rule Postgres names the column instead. <2pts>]
+
+# Part 7: Relationships between tables
+
+#TODO [For each pair in YOUR tables say which kind of relationship it is (one-to-many, one-to-one or many-to-many) and which table holds the foreign key: (a) customers and invoices, (b) invoices and invoice_lines, (c) products and invoice_lines, (d) invoices and products. <4pts>]
+
+#TODO [Which table is the "join table" of the many-to-many relationship between invoices and products? Why does it hold more than the two foreign keys (which columns?), <2pts>]
+
+#TODO [Why is its primary key a *triple* and not an `id` or just the pair of the two foreign keys? <1pts>]
+
+# Part 8: Storage
+
+**This entire part is optional for undergraduates but required for MASTERS students.** Answer from the lecture and from what you measured above. Show your arithmetic.
+
+#TODO [MASTERS ONLY: The raw table takes about 60 MB for 541,909 rows (about 117 bytes per row, with 28 bytes of overhead). The four normalized tables take about 56 MB. Using \dt+ and \di+, how many MB of the 56 are indexes, and how many are the tables themselves? Where did the saved bytes of the raw rows go, and where did the new bytes come from? <2pts>]
+#TODO [MASTERS ONLY: Run `REINDEX INDEX invoice_lines_pkey;` and compare `pg_indexes_size('invoice_lines')` before and after. Was the index built one row at a time or all at once, and why does that change its size? Why is it faster to add the foreign keys *after* a big load than before it? <3pts>]
+
+Leave the `retail` database and all of its tables and views alone: you will continue with them in the next lab.
+
+```sql
+\q
+```
+
+# Final checklist
+
+Before you push, check that:
+
+* every `#TODO` has a line afterwards that is filled in with your SQL, the real output, or a written English answer to the question in your own words;
+* `retail.csv` is **not** in your repository (`git status` should not mention it: your `.gitignore` line from Part 0 keeps it out);
+* the database `retail` still has your table `retail_raw`, your views and your four tables (`\dt` and `\dv` in `psql retail`): Lab 8 uses them;
+* the file renders: `quarto render lab07.qmd` produces an HTML page with no errors (nothing in this lab is executed during rendering).
+
